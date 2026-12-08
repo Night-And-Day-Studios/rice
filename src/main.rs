@@ -21,7 +21,7 @@ use ConfigFile::{
     defaultSettingsJson, loadSettings, Settings, CONFIG_FILE_NAME, DEFAULT_CLIENT_ENTRY_PATH,
     DEFAULT_MOUNT_UI_PATH, DEFAULT_SERVER_ENTRY_PATH,
 };
-use SourceTree::{buildProject, TreeOptions};
+use SourceTree::{buildProject, buildSourcemap, TreeOptions};
 
 const LuauBareExtension: &str = "luau";
 const DebounceMilliseconds: u64 = 200;
@@ -30,6 +30,7 @@ const MillisecondsPerSecond: u128 = 1000;
 const TEMPORARY_SUFFIX: &str = ".tmp";
 
 const ProjectFileName: &str = "rice.project.json";
+const SourcemapFileName: &str = "sourcemap.json";
 const GitignoreFileName: &str = ".gitignore";
 const GitkeepFileName: &str = ".gitkeep";
 
@@ -617,18 +618,46 @@ fn WriteProjectFile(Config: &ProjectConfig) -> StepResult {
         Err(errors) => return StepResult::Failed(Some("not written".into()), errors),
     };
 
-    let mut serialized = match serde_json::to_string_pretty(&output.project) {
+    let sourcemap = match buildSourcemap(&output.project) {
+        Ok(sourcemap) => sourcemap,
+        Err(error) => return StepResult::FailedWithError("invalid sourcemap", error),
+    };
+
+    let mut projectJson = match serde_json::to_string_pretty(&output.project) {
         Ok(json) => json,
         Err(jsonError) => return StepResult::FailedWithError("JSON error", jsonError),
     };
-    serialized.push('\n');
+    projectJson.push('\n');
 
-    let mut result = match writeAtomically(&Config.Root, ProjectFileName, &serialized) {
-        Ok(true) => StepResult::Succeeded(),
-        Ok(false) => StepResult::Skipped("unchanged"),
+    let mut sourcemapJson = match serde_json::to_string_pretty(&sourcemap) {
+        Ok(json) => json,
+        Err(jsonError) => return StepResult::FailedWithError("sourcemap JSON error", jsonError),
+    };
+    sourcemapJson.push('\n');
+
+    let projectChanged = match writeAtomically(&Config.Root, ProjectFileName, &projectJson) {
+        Ok(changed) => changed,
         Err(writeError) => {
-            StepResult::FailedWithError(format!("failed writing {ProjectFileName}"), writeError)
+            return StepResult::FailedWithError(
+                format!("failed writing {ProjectFileName}"),
+                writeError,
+            )
         }
+    };
+    let sourcemapChanged = match writeAtomically(&Config.Root, SourcemapFileName, &sourcemapJson) {
+        Ok(changed) => changed,
+        Err(writeError) => {
+            return StepResult::FailedWithError(
+                format!("failed writing {SourcemapFileName}"),
+                writeError,
+            )
+        }
+    };
+
+    let mut result = if projectChanged || sourcemapChanged {
+        StepResult::Succeeded()
+    } else {
+        StepResult::Skipped("unchanged")
     };
     result.Details = output.warnings;
     result
@@ -768,7 +797,7 @@ fn RegenerateAfterChange(Config: &ProjectConfig, Style: &TerminalStyle, FailureC
 
     println!("\n{}", Style.Dim("src changed"));
     RunStep(
-        &format!("Regenerate {ProjectFileName}"),
+        &format!("Regenerate {ProjectFileName} and {SourcemapFileName}"),
         Style,
         FailureCount,
         || Outcome,
@@ -876,7 +905,7 @@ fn main() -> ExitCode {
     let ProjectGeneration = WriteProjectFile(&Config);
     let HasValidProject = ProjectGeneration.Status != StepStatus::Failed;
     RunStep(
-        &format!("Generate {ProjectFileName}"),
+        &format!("Generate {ProjectFileName} and {SourcemapFileName}"),
         &Style,
         &mut FailureCount,
         || ProjectGeneration,

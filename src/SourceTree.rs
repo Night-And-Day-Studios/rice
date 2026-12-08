@@ -37,6 +37,17 @@ pub struct RiceProject {
     pub mounts: Vec<ProjectMount>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcemapNode {
+    pub name: String,
+    pub class_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SourcemapNode>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectMount {
     pub at: Vec<String>,
@@ -69,6 +80,89 @@ pub enum ScriptClass {
 pub struct BuildOutput {
     pub project: RiceProject,
     pub warnings: Vec<String>,
+}
+
+fn newSourcemapNode(name: &str, className: &str) -> SourcemapNode {
+    SourcemapNode {
+        name: name.to_string(),
+        class_name: className.to_string(),
+        file_paths: Vec::new(),
+        children: Vec::new(),
+    }
+}
+
+fn ensureSourcemapChild<'a>(
+    parent: &'a mut SourcemapNode,
+    name: &str,
+    className: &str,
+) -> Result<&'a mut SourcemapNode, String> {
+    if let Some(index) = parent.children.iter().position(|child| child.name == name) {
+        let child = &mut parent.children[index];
+        if child.class_name != className {
+            return Err(format!(
+                "sourcemap entry `{name}` has conflicting classes `{}` and `{className}`",
+                child.class_name
+            ));
+        }
+        return Ok(child);
+    }
+
+    parent.children.push(newSourcemapNode(name, className));
+    Ok(parent.children.last_mut().unwrap())
+}
+
+fn addSourcemapEntry(parent: &mut SourcemapNode, entry: &ProjectEntry) -> Result<(), String> {
+    match entry {
+        ProjectEntry::Folder { name, children } => {
+            let node = ensureSourcemapChild(parent, name, "Folder")?;
+            for child in children {
+                addSourcemapEntry(node, child)?;
+            }
+        }
+        ProjectEntry::Script {
+            name,
+            class,
+            source,
+            children,
+        } => {
+            let className = match class {
+                ScriptClass::Module => "ModuleScript",
+                ScriptClass::Server => "Script",
+                ScriptClass::Client => "LocalScript",
+            };
+            let node = ensureSourcemapChild(parent, name, className)?;
+            if !node.file_paths.contains(source) {
+                node.file_paths.push(source.clone());
+            }
+            for child in children {
+                addSourcemapEntry(node, child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pruneSourcemapNode(node: &mut SourcemapNode) {
+    for child in &mut node.children {
+        pruneSourcemapNode(child);
+    }
+    node.children
+        .retain(|child| !child.file_paths.is_empty() || !child.children.is_empty());
+}
+
+pub fn buildSourcemap(project: &RiceProject) -> Result<SourcemapNode, String> {
+    let mut root = newSourcemapNode("game", "DataModel");
+    for mount in &project.mounts {
+        let mut parent = &mut root;
+        for segment in &mount.at {
+            parent = ensureSourcemapChild(parent, segment, segment)?;
+        }
+        for entry in &mount.entries {
+            addSourcemapEntry(parent, entry)?;
+        }
+    }
+    pruneSourcemapNode(&mut root);
+    Ok(root)
 }
 
 struct SourceFile {
@@ -726,6 +820,52 @@ mod tests {
         let mut errors = Vec::new();
         mapSourceFiles(files, &mut trees, &mut warnings, &mut errors);
         (warnings, errors)
+    }
+
+    #[test]
+    fn sourcemap_includes_script_class_paths_and_ancestors() {
+        let project = RiceProject {
+            format_version: 1,
+            name: "test".to_string(),
+            mounts: vec![ProjectMount {
+                at: vec!["ServerScriptService".into(), SOURCE_FOLDER_NAME.into()],
+                entries: vec![ProjectEntry::Folder {
+                    name: "Functions".into(),
+                    children: vec![
+                        ProjectEntry::Script {
+                            name: "Test".into(),
+                            class: ScriptClass::Module,
+                            source: "src/functions/Test@server.luau".into(),
+                            children: Vec::new(),
+                        },
+                        ProjectEntry::Folder {
+                            name: "Empty".into(),
+                            children: Vec::new(),
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        let sourcemap = buildSourcemap(&project).unwrap();
+        let json = serde_json::to_value(sourcemap).unwrap();
+        assert_eq!(json["name"], "game");
+        assert_eq!(json["className"], "DataModel");
+        assert_eq!(
+            json["children"][0]["children"][0]["children"][0]["children"][0]["className"],
+            "ModuleScript"
+        );
+        assert_eq!(
+            json["children"][0]["children"][0]["children"][0]["children"][0]["filePaths"][0],
+            "src/functions/Test@server.luau"
+        );
+        assert_eq!(
+            json["children"][0]["children"][0]["children"][0]["children"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
