@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use rice::config::Config;
+use rice::init::initialize_project;
 use rice::routing::PathRegistry;
 use rice::server;
 use rice::sync::SyncEngine;
@@ -27,6 +28,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    Init {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     Serve {
         #[arg(short, long, default_value = "sync.toml")]
         config: PathBuf,
@@ -53,6 +58,10 @@ async fn main() -> Result<()> {
         .init();
 
     match Cli::parse().command {
+        Commands::Init { path } => {
+            initialize_project(&path)?;
+            println!("Initialized Rice project in {}", path.display());
+        }
         Commands::Serve {
             config,
             port,

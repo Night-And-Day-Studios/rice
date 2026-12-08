@@ -103,9 +103,16 @@ src/
 Install Rust and the Rojo CLI, then:
 
 ```powershell
+cargo run -- init
 cargo run -- serve --config sync.toml
 cargo run -- build --config sync.toml --output game.rbxl
 ```
+
+`rice init [PATH]` creates `sync.toml`, `default.project.json`, and the
+`src/Shared` source directory in the target directory (the current directory
+by default). The generated configuration matches the example layout and uses
+the target directory name as the project name. Existing config or project
+files are never overwritten.
 
 Install `plugin/Rice.plugin.lua` as a local Roblox Studio plugin. Copy the
 one-time token printed by `rice serve` into the plugin's `TOKEN` constant, save,
@@ -115,6 +122,7 @@ and click **Rice Connect**. Roblox Studio HTTP requests must be enabled.
 
 ```text
 Cargo.toml
+.github/agents/
 src/
   config.rs
   main.rs
@@ -129,6 +137,10 @@ examples/
   sync.toml
   default.project.json
 ```
+
+Copilot custom agents are available in `.github/agents/`: Rice Implementer for
+focused code changes, Rice Reviewer for change reviews, and Rice Release Manager
+for preparing and publishing versioned releases.
 
 The optional `rbx-io` feature exposes `rbx_dom_weak`, `rbx_binary`, and `rbx_xml`
 model readers/writers. The build command still delegates to Rojo to avoid

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod init;
 #[cfg(feature = "rbx-io")]
 pub mod rbx_io;
 #[path = "Routing.rs"]
