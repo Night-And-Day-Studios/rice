@@ -59,6 +59,11 @@ cargo run --manifest-path "C:\path\to\tools\rice\Cargo.toml" -- --skip-install -
 `--force` overwrites scaffold files that already exist. `--skip-install` skips the optional
 `wally install` step. Run `rice --help` for the full option list.
 
+## Prebuilt release
+
+GitHub Actions builds the Windows x64 executable on pushes to `main` and pull requests. Pushing
+a `v*` tag also publishes a `rice-windows-x86_64.zip` release asset.
+
 ## Project settings and routing
 
 Rice creates `rice.json` on the first normal run. You can edit its routes and source folders; Rice
