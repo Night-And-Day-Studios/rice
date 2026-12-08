@@ -46,27 +46,27 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            asset: rice-linux-x86_64
+            asset: rice-linux-x86_64.zip
           - os: windows-latest
-            asset: rice-windows-x86_64.exe
+            asset: rice-windows-x86_64.zip
     steps:
       - uses: actions/checkout@v4
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
         run: cargo build --locked --release --all-features
-      - name: Package Windows binary
+      - name: Package Windows binary as ZIP
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item -Path 'target\release\rice.exe' -Destination "dist\${{ matrix.asset }}"
-      - name: Package Unix binary
+          Compress-Archive -Path 'target\release\rice.exe' -DestinationPath "dist\${{ matrix.asset }}"
+      - name: Package Unix binary as ZIP
         if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/rice "dist/${{ matrix.asset }}"
+          zip -j "dist/${{ matrix.asset }}" target/release/rice
       - uses: actions/upload-artifact@v4
         with:
           name: rice-${{ matrix.asset }}
