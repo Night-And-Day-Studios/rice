@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 const LUAU_EXTENSION: &str = ".luau";
+const LUA_EXTENSION: &str = ".lua";
 const INIT_FILE_STEM: &str = "init";
 const POSIX_SEPARATOR: &str = "/";
 const NATIVE_SCRIPT_SUFFIXES: &[&str] = &[".server", ".client"];
@@ -472,7 +473,10 @@ fn scriptClass(path: &Path) -> ScriptClass {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    let stem = fileName.strip_suffix(LUAU_EXTENSION).unwrap_or(fileName);
+    let stem = fileName
+        .strip_suffix(LUAU_EXTENSION)
+        .or_else(|| fileName.strip_suffix(LUA_EXTENSION))
+        .unwrap_or(fileName);
     let stem = stem.rsplit_once('@').map(|(base, _)| base).unwrap_or(stem);
     if stem.ends_with(".server") {
         ScriptClass::Server
@@ -494,6 +498,72 @@ fn relativeSourcePath(root: &Path, path: &Path) -> Result<String, String> {
         .join(POSIX_SEPARATOR))
 }
 
+#[derive(Deserialize)]
+struct WallyPackageProject {
+    name: Option<String>,
+    tree: Option<WallyPackageTree>,
+}
+
+#[derive(Deserialize)]
+struct WallyPackageTree {
+    #[serde(rename = "$path")]
+    path: Option<String>,
+}
+
+fn wallyPackageEntry(directory: &Path, root: &Path) -> Result<Option<ProjectEntry>, String> {
+    let projectPath = directory.join("default.project.json");
+    let text = fs::read_to_string(&projectPath)
+        .map_err(|error| format!("cannot read {}: {error}", projectPath.display()))?;
+    let project: WallyPackageProject = serde_json::from_str(&text)
+        .map_err(|error| format!("invalid {}: {error}", projectPath.display()))?;
+    let relativeTreePath = project
+        .tree
+        .and_then(|tree| tree.path)
+        .ok_or_else(|| format!("{} has no tree.$path", projectPath.display()))?;
+    let relativeTreePath = Path::new(&relativeTreePath);
+    if relativeTreePath.is_absolute()
+        || relativeTreePath
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(format!(
+            "{} contains an invalid $path",
+            projectPath.display()
+        ));
+    }
+
+    let treePath = directory.join(relativeTreePath);
+    if !treePath.is_dir() {
+        return Err(format!(
+            "{} points to missing directory {}",
+            projectPath.display(),
+            treePath.display()
+        ));
+    }
+    let name = project
+        .name
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            directory
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+        })
+        .ok_or_else(|| format!("{} has no project name", projectPath.display()))?;
+    if let Some(initPath) = findInitFile(&treePath) {
+        Ok(Some(ProjectEntry::Script {
+            name,
+            class: scriptClass(&initPath),
+            source: relativeSourcePath(root, &initPath)?,
+            children: directoryEntries(&treePath, root)?,
+        }))
+    } else {
+        Ok(Some(ProjectEntry::Folder {
+            name,
+            children: directoryEntries(&treePath, root)?,
+        }))
+    }
+}
+
 fn directoryEntries(directory: &Path, root: &Path) -> Result<Vec<ProjectEntry>, String> {
     let entries = fs::read_dir(directory)
         .map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
@@ -508,7 +578,12 @@ fn directoryEntries(directory: &Path, root: &Path) -> Result<Vec<ProjectEntry>, 
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         let child = if path.is_dir() {
-            if let Some(initPath) = findInitFile(&path) {
+            if path.join("default.project.json").is_file() {
+                let Some(packageEntry) = wallyPackageEntry(&path, root)? else {
+                    continue;
+                };
+                packageEntry
+            } else if let Some(initPath) = findInitFile(&path) {
                 ProjectEntry::Script {
                     name,
                     class: scriptClass(&initPath),
@@ -521,7 +596,10 @@ fn directoryEntries(directory: &Path, root: &Path) -> Result<Vec<ProjectEntry>, 
                     children: directoryEntries(&path, root)?,
                 }
             }
-        } else if let Some(stem) = name.strip_suffix(LUAU_EXTENSION) {
+        } else if let Some(stem) = name
+            .strip_suffix(LUAU_EXTENSION)
+            .or_else(|| name.strip_suffix(LUA_EXTENSION))
+        {
             if stem == INIT_FILE_STEM || stem.starts_with("init.") {
                 continue;
             }
@@ -548,6 +626,40 @@ fn directoryEntries(directory: &Path, root: &Path) -> Result<Vec<ProjectEntry>, 
         children.push(child);
     }
     Ok(children)
+}
+
+fn packageMounts(options: &TreeOptions, errors: &mut Vec<String>) -> Vec<ProjectMount> {
+    let mut mounts = Vec::new();
+    for (directoryName, route) in &options.settings.packages {
+        let Some(destination) = options.settings.routes.get(route) else {
+            errors.push(format!("packages.{directoryName}: unknown route `{route}`"));
+            continue;
+        };
+        let directory = options.root.join(directoryName);
+        if !directory.is_dir() {
+            continue;
+        }
+        let mut at = destinationSegments(destination);
+        at.extend(
+            Path::new(directoryName)
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(segment) => {
+                        Some(segment.to_string_lossy().to_string())
+                    }
+                    _ => None,
+                }),
+        );
+        if at.iter().any(|segment| segment.is_empty()) || at.len() < 2 {
+            errors.push(format!("packages.{directoryName}: invalid mount path"));
+            continue;
+        }
+        match directoryEntries(&directory, &options.root) {
+            Ok(entries) => mounts.push(ProjectMount { at, entries }),
+            Err(error) => errors.push(format!("packages.{directoryName}: {error}")),
+        }
+    }
+    mounts
 }
 
 fn projectEntry(
@@ -666,7 +778,9 @@ pub fn buildProject(options: &TreeOptions) -> Result<BuildOutput, Vec<String>> {
         return Err(errors);
     }
 
-    let project = buildRiceProject(options, trees, &mut warnings, &mut errors);
+    let mut project = buildRiceProject(options, trees, &mut warnings, &mut errors);
+    project.mounts.extend(packageMounts(options, &mut errors));
+    project.mounts.sort_by(|left, right| left.at.cmp(&right.at));
 
     if !errors.is_empty() {
         errors.sort();
@@ -779,6 +893,72 @@ mod tests {
     fn nativeScriptSuffixIsStripped() {
         assert_eq!(stripNativeScriptSuffix("combat.server"), "combat");
         assert_eq!(stripNativeScriptSuffix("combat"), "combat");
+    }
+
+    #[test]
+    fn wally_packages_are_added_as_service_mounts() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let uniqueId = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rice-wally-packages-{}-{uniqueId}",
+            std::process::id()
+        ));
+        let packageDirectory = root.join("Packages");
+        let dependencyDirectory = packageDirectory
+            .join("_Index")
+            .join("user_networking@0.1.1")
+            .join("networking");
+        let sourceDirectory = dependencyDirectory.join("src");
+        fs::create_dir_all(&sourceDirectory).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            packageDirectory.join("Networking.lua"),
+            "return require(script.Parent._Index)",
+        )
+        .unwrap();
+        fs::write(
+            dependencyDirectory.join("default.project.json"),
+            r#"{"name":"networking","tree":{"$path":"src"}}"#,
+        )
+        .unwrap();
+        fs::write(sourceDirectory.join("init.luau"), "return {}").unwrap();
+
+        let output = buildProject(&TreeOptions {
+            root: root.clone(),
+            sourceDirectory: root.join("src"),
+            projectName: "test".to_string(),
+            settings: Settings::default(),
+        })
+        .unwrap();
+        let packagesMount = output
+            .project
+            .mounts
+            .iter()
+            .find(|mount| mount.at == vec!["ReplicatedStorage".to_string(), "Packages".to_string()])
+            .unwrap();
+        assert!(matches!(
+            findEntry(&packagesMount.entries, "Networking"),
+            Some(ProjectEntry::Script {
+                class: ScriptClass::Module,
+                source,
+                ..
+            }) if source == "Packages/Networking.lua"
+        ));
+        let dependency = findEntry(&packagesMount.entries, "networking").unwrap();
+        assert!(matches!(
+            dependency,
+            ProjectEntry::Script {
+                class: ScriptClass::Module,
+                source,
+                ..
+            } if source == "Packages/_Index/user_networking@0.1.1/networking/src/init.luau"
+        ));
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

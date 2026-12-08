@@ -99,5 +99,6 @@ Route tags choose a destination without changing the script class:
 - A combination such as `Combat.server@server.luau` routes a Script to the server.
 
 The default scaffold includes startup scripts under `src/startup/`. Wally package installation is
-optional and separate from Rice's Studio sync, which currently maps project scripts and folders
-under `src/`.
+optional. When installed, configured package directories such as `Packages/` and `ServerPackages/`
+are included in Rice's project manifest and synced to their configured route service. Wally package
+files are managed by Wally, so Studio edits under those package mounts are not written back.

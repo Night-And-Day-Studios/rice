@@ -674,12 +674,16 @@ fn isConfigPath(changedPath: &Path) -> bool {
 }
 
 fn IsRelevantPath(ChangedPath: &Path, Config: &ProjectConfig) -> bool {
-    if !ChangedPath.starts_with(&Config.SourceDirectory) {
-        return isPackagePath(ChangedPath, Config);
+    let extension = ChangedPath.extension().and_then(|text| text.to_str());
+    if ChangedPath.starts_with(&Config.SourceDirectory) {
+        return extension == Some(LuauBareExtension) || !ChangedPath.is_file();
     }
 
-    let extension = ChangedPath.extension().and_then(|text| text.to_str());
-    extension == Some(LuauBareExtension) || !ChangedPath.is_file()
+    isPackagePath(ChangedPath, Config)
+        && (matches!(extension, Some("lua" | "luau"))
+            || ChangedPath.file_name().and_then(|name| name.to_str())
+                == Some("default.project.json")
+            || !ChangedPath.is_file())
 }
 
 fn HasRelevantEvent(Events: &[DebouncedEvent], Config: &ProjectConfig) -> bool {
@@ -748,10 +752,7 @@ fn RegisterWatchTargets(
         (Config.Root.clone(), RecursiveMode::NonRecursive),
     ];
     for PackageDirectory in Config.settings.packages.keys() {
-        WatchTargets.push((
-            Config.Root.join(PackageDirectory),
-            RecursiveMode::NonRecursive,
-        ));
+        WatchTargets.push((Config.Root.join(PackageDirectory), RecursiveMode::Recursive));
     }
 
     for (Directory, Mode) in WatchTargets {
@@ -851,7 +852,7 @@ fn PrintSummary(Config: &ProjectConfig, Style: &TerminalStyle, FailureCount: usi
         );
         if !Config.IsWatching {
             println!(
-                "  {}  re-run without {} to keep syncing after .luau files change",
+                "  {}  re-run without {} to keep syncing after source/package files change",
                 Style.Dim("tip "),
                 Style.Cyan("--once")
             );

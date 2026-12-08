@@ -166,8 +166,11 @@ fn orderChanges(changes: &mut [Change]) {
 
 // ───────────────────────── Rice naming rules ─────────────────────────
 
-fn is_luau(p: &Path) -> bool {
-    p.extension().and_then(|e| e.to_str()) == Some("luau")
+fn is_script_source(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|extension| extension.to_str()),
+        Some("lua" | "luau")
+    )
 }
 
 /// Canonicalize, falling back to canonical(parent)/name for files that no longer exist.
@@ -221,7 +224,10 @@ fn file_kind(path: &Path) -> Kind {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let stem = name.strip_suffix(".luau").unwrap_or(&name);
+    let stem = name
+        .strip_suffix(".luau")
+        .or_else(|| name.strip_suffix(".lua"))
+        .unwrap_or(&name);
     let base = stem.rsplit_once('@').map(|(base, _)| base).unwrap_or(stem);
     let base = base.trim_end();
     if base.ends_with(".server") || base == "init.server" {
@@ -299,7 +305,7 @@ fn collectEntries(
                     || relativePath
                         .components()
                         .any(|component| !matches!(component, std::path::Component::Normal(_)))
-                    || !is_luau(relativePath)
+                    || !is_script_source(relativePath)
                 {
                     return Err(format!("invalid script source path `{source}`"));
                 }
@@ -335,10 +341,7 @@ fn buildMaps(project: &RiceProject, root: &Path) -> Result<Maps, String> {
 
     let mut maps = Maps::default();
     for mount in &project.mounts {
-        if mount.at.len() < 2
-            || mount.at.last().map(String::as_str) != Some(SOURCE_FOLDER_NAME)
-            || mount.at.iter().any(|segment| !validSegment(segment))
-        {
+        if mount.at.len() < 2 || mount.at.iter().any(|segment| !validSegment(segment)) {
             return Err(format!("invalid mount path `{}`", mount.at.join(".")));
         }
         if maps.roots.contains(&mount.at) {
@@ -347,7 +350,9 @@ fn buildMaps(project: &RiceProject, root: &Path) -> Result<Maps, String> {
                 mount.at.join(".")
             ));
         }
-        maps.roots.push(mount.at.clone());
+        if mount.at.last().map(String::as_str) == Some(SOURCE_FOLDER_NAME) {
+            maps.roots.push(mount.at.clone());
+        }
         maps.folders.insert(mount.at.clone());
         collectEntries(&mount.entries, &mount.at, root, &mut maps)?;
     }
@@ -1112,6 +1117,47 @@ mod tests {
             SOURCE_FOLDER_NAME.into(),
             "Features".into(),
         ]));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn package_mounts_map_lua_modules_without_enabling_studio_writeback() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rice-sync-package-map-{}-{unique_id}",
+            std::process::id()
+        ));
+        let source = root.join("Packages").join("Networking.lua");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "return {}").unwrap();
+
+        let project = RiceProject {
+            format_version: 1,
+            name: "test".to_string(),
+            mounts: vec![crate::SourceTree::ProjectMount {
+                at: vec!["ReplicatedStorage".into(), "Packages".into()],
+                entries: vec![ProjectEntry::Script {
+                    name: "Networking".into(),
+                    class: ScriptClass::Module,
+                    source: "Packages/Networking.lua".into(),
+                    children: Vec::new(),
+                }],
+            }],
+        };
+        let maps = buildMaps(&project, &root).unwrap();
+        assert!(maps.roots.is_empty());
+        assert_eq!(
+            maps.i2f.get(&vec![
+                "ReplicatedStorage".into(),
+                "Packages".into(),
+                "Networking".into()
+            ]),
+            Some(&norm(&source))
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
