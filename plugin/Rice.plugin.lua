@@ -17,7 +17,7 @@ local widgetInfo = DockWidgetPluginGuiInfo.new(
 	320,
 	170
 )
-local widget = plugin:CreateDockWidgetPluginGui("RiceSyncWidget", widgetInfo)
+local widget = plugin:CreateDockWidgetPluginGuiAsync("RiceSyncWidget", widgetInfo)
 widget.Title = "Rice Sync"
 
 local panel = Instance.new("Frame")
@@ -131,6 +131,20 @@ end
 
 local function isScript(instance)
 	return instance:IsA("Script") or instance:IsA("LocalScript") or instance:IsA("ModuleScript")
+end
+
+local function isProjectContainer(instance)
+	if instance:IsA("Folder") then
+		return true
+	end
+
+	return table.find({
+		"StarterPlayerScripts",
+		"StarterCharacterScripts",
+		"StarterGear",
+		"StarterPack",
+		"StarterGui",
+	}, instance.ClassName) ~= nil
 end
 
 local function kindFor(instance)
@@ -402,7 +416,7 @@ local function parentFor(path)
 			suppressedInstances[child] = true
 			child.Parent = current
 		end
-		if index < #path and not child:IsA("Folder") and not isScript(child) then
+		if index < #path and not isProjectContainer(child) then
 			error(path[index] .. " cannot contain Rice project entries")
 		end
 		current = child

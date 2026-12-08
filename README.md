@@ -30,6 +30,9 @@ changes then update Studio, and Studio script edits and new scripts are written 
 The initial snapshot is disk-authoritative: save Studio-only changes before connecting. The server
 binds to loopback only.
 
+New scripts created in a non-default route are written in the matching `src/` folder with a route
+tag, such as `src/functions/Test@server.luau`, so Rice can route them back to the same service.
+
 ## Common commands
 
 Run once and exit after generating the manifest:

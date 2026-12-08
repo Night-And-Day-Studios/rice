@@ -529,6 +529,15 @@ impl State {
         Ok(dir)
     }
 
+    fn route_for_dest(&self, dest: &str) -> Option<String> {
+        self.routes
+            .iter()
+            .find(|(name, route_dest)| {
+                name.as_str() != DEFAULT_ROUTE && route_dest.as_str() == dest
+            })
+            .map(|(name, _)| name.clone())
+    }
+
     fn new_file_path(&self, path: &[String], kind: Kind) -> Result<PathBuf, String> {
         let (dest, rest) = self.locate(path)?;
         let (name, folders) = rest
@@ -542,11 +551,23 @@ impl State {
                 "`{name}` would be renamed or re-routed by Rice (generic name or contains @)"
             ));
         }
-        let dir = self.base_dir(&dest, folders, true)?;
-        let file = match kind {
-            Kind::Module => format!("{name}.luau"),
-            Kind::Server => format!("{name}.server.luau"),
-            Kind::Client => format!("{name}.client.luau"),
+        let route = if self.routes.get(DEFAULT_ROUTE).map(String::as_str) == Some(dest.as_str()) {
+            None
+        } else {
+            Some(
+                self.route_for_dest(&dest)
+                    .ok_or("no Rice route targets this service (see rice.json)")?,
+            )
+        };
+        let dir = self.base_dir(&dest, folders, false)?;
+        let script_name = match kind {
+            Kind::Module => name.to_string(),
+            Kind::Server => format!("{name}.server"),
+            Kind::Client => format!("{name}.client"),
+        };
+        let file = match route {
+            Some(route) => format!("{script_name}@{route}.luau"),
+            None => format!("{script_name}.luau"),
         };
         Ok(dir.join(file))
     }
@@ -950,7 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn studio_modules_use_the_matching_rice_route_folder() {
+    fn studio_scripts_use_route_tags_in_the_matching_source_folder() {
         let src = PathBuf::from("project").join("src");
         let state = State {
             root: PathBuf::from("project"),
@@ -983,13 +1004,13 @@ mod tests {
                     &[
                         "ServerScriptService".into(),
                         SOURCE_FOLDER_NAME.into(),
-                        "Features".into(),
+                        "Functions".into(),
                         "Combat".into(),
                     ],
                     Kind::Module,
                 )
                 .unwrap(),
-            src.join("server").join("features").join("Combat.luau")
+            src.join("functions").join("Combat@server.luau")
         );
         assert_eq!(
             state
@@ -997,15 +1018,14 @@ mod tests {
                     &[
                         "ServerScriptService".into(),
                         SOURCE_FOLDER_NAME.into(),
-                        "Features".into(),
+                        "Functions".into(),
                         "CombatScript".into(),
                     ],
                     Kind::Server,
                 )
                 .unwrap(),
-            src.join("server")
-                .join("features")
-                .join("CombatScript.server.luau")
+            src.join("functions")
+                .join("CombatScript.server@server.luau")
         );
     }
 }
