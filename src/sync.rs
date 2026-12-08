@@ -7,8 +7,9 @@
 //!   GET  /snapshot        -> { name, seq, mounts, changes }   (disk wins on connect)
 //!   GET  /poll?since=N    -> { seq, mounts, changes }         (long-poll, disk -> Studio)
 //!   POST /push {changes}  -> { ok, errors }                   (Studio -> disk)
+//!   POST /sourcemap {tree} -> { ok, errors }                  (Studio DataModel -> sourcemap.json)
 
-use crate::SourceTree::{ProjectEntry, RiceProject, ScriptClass};
+use crate::SourceTree::{ProjectEntry, RiceProject, ScriptClass, SourcemapNode};
 use notify::RecursiveMode;
 use notify_debouncer_mini::{new_debouncer, DebounceEventResult};
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,67 @@ struct Change {
     source: Option<String>,
     #[serde(default, rename = "hasChildren")]
     has_children: bool,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct StudioNode {
+    name: String,
+    class_name: String,
+    #[serde(default)]
+    children: Vec<StudioNode>,
+}
+
+fn sourcemap_node(
+    node: &StudioNode,
+    path: &mut Vec<String>,
+    state: &State,
+) -> Result<SourcemapNode, String> {
+    let is_root = node.name == "game" && node.class_name == "DataModel";
+    if !is_root && !validSegment(&node.name) {
+        return Err(format!("invalid Studio instance name `{}`", node.name));
+    }
+
+    if !is_root {
+        path.push(node.name.clone());
+    }
+    let file_paths = state
+        .i2f
+        .get(path)
+        .filter(|_| {
+            matches!(
+                node.class_name.as_str(),
+                "Script" | "LocalScript" | "ModuleScript"
+            )
+        })
+        .map(|file| -> Result<Vec<String>, String> {
+            let relative = file
+                .strip_prefix(&state.root)
+                .map_err(|error| format!("source path is outside project root: {error}"))?;
+            let source_path = relative
+                .iter()
+                .map(|segment| segment.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            Ok(vec![source_path])
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let children = node
+        .children
+        .iter()
+        .map(|child| sourcemap_node(child, path, state))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !is_root {
+        path.pop();
+    }
+
+    Ok(SourcemapNode {
+        name: node.name.clone(),
+        class_name: node.class_name.clone(),
+        file_paths,
+        children,
+    })
 }
 
 fn change(op: &str, path: Vec<String>, kind: &str, source: Option<String>) -> Change {
@@ -334,6 +396,7 @@ struct State {
     /// instance path -> hash of last synced source (echo suppression)
     known: HashMap<Vec<String>, u64>,
     known_dirs: HashSet<Vec<String>>,
+    studio_tree: Option<StudioNode>,
     outbox: Vec<(u64, Change)>,
     seq: u64,
 }
@@ -355,6 +418,33 @@ fn read_src(p: &Path) -> Option<String> {
 }
 
 impl State {
+    fn write_sourcemap(&self, tree: &StudioNode) -> Result<(), String> {
+        let mut path = Vec::new();
+        let sourcemap = sourcemap_node(tree, &mut path, self)?;
+        let mut serialized = serde_json::to_string_pretty(&sourcemap)
+            .map_err(|error| format!("could not serialize sourcemap: {error}"))?;
+        serialized.push('\n');
+
+        let output = self.root.join("sourcemap.json");
+        let temporary = self.root.join("sourcemap.json.tmp");
+        fs::write(&temporary, serialized)
+            .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
+        if let Err(error) = fs::rename(&temporary, &output) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("could not replace {}: {error}", output.display()));
+        }
+        Ok(())
+    }
+
+    fn update_sourcemap(&mut self, tree: StudioNode) -> Result<(), String> {
+        if tree.name != "game" || tree.class_name != "DataModel" {
+            return Err("Studio sourcemap root must be game (DataModel)".into());
+        }
+        self.write_sourcemap(&tree)?;
+        self.studio_tree = Some(tree);
+        Ok(())
+    }
+
     fn emit(&mut self, c: Change) {
         self.seq += 1;
         let seq = self.seq;
@@ -374,6 +464,9 @@ impl State {
         self.i2f = m.i2f;
         self.folders = m.folders;
         self.roots = m.roots;
+        if let Some(tree) = self.studio_tree.as_ref() {
+            self.write_sourcemap(tree)?;
+        }
         Ok(())
     }
 
@@ -715,6 +808,34 @@ fn handle(mut req: Request, sh: &Shared) {
                 Err(e) => json_resp(&serde_json::json!({ "ok": false, "errors": [e.to_string()] })),
             }
         }
+        (&Method::Post, "/sourcemap") => {
+            let mut body = String::new();
+            #[derive(Deserialize)]
+            struct SourcemapSnapshot {
+                tree: StudioNode,
+            }
+
+            match req.as_reader().read_to_string(&mut body) {
+                Ok(_) => match serde_json::from_str::<SourcemapSnapshot>(&body) {
+                    Ok(snapshot) => {
+                        let mut state = sh.state.lock().unwrap();
+                        match state.update_sourcemap(snapshot.tree) {
+                            Ok(()) => json_resp(&serde_json::json!({ "ok": true })),
+                            Err(error) => {
+                                json_resp(&serde_json::json!({ "ok": false, "errors": [error] }))
+                            }
+                        }
+                    }
+                    Err(error) => json_resp(
+                        &serde_json::json!({ "ok": false, "errors": [error.to_string()] }),
+                    ),
+                },
+                Err(error) => json_resp(&serde_json::json!({
+                    "ok": false,
+                    "errors": [format!("could not read sourcemap request: {error}")]
+                })),
+            }
+        }
         _ => Response::from_data(b"not found".to_vec()).with_status_code(404),
     };
 
@@ -757,6 +878,7 @@ pub fn run(
         roots: Vec::new(),
         known: HashMap::new(),
         known_dirs: HashSet::new(),
+        studio_tree: None,
         outbox: Vec::new(),
         seq: 0,
     };
@@ -858,6 +980,89 @@ mod tests {
             load_routes(&root).get("server").map(String::as_str),
             Some("ServerStorage")
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn studio_sourcemap_keeps_the_full_tree_and_adds_rice_source_paths() {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rice-sync-sourcemap-{}-{unique_id}",
+            std::process::id()
+        ));
+        let source = root.join("src").join("functions").join("Test@server.luau");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "return true").unwrap();
+
+        let script_path = vec![
+            "ServerScriptService".into(),
+            SOURCE_FOLDER_NAME.into(),
+            "Functions".into(),
+            "Test".into(),
+        ];
+        let mut state = State {
+            root: root.clone(),
+            project_file: root.join("rice.project.json"),
+            src: root.join("src"),
+            routes: BTreeMap::new(),
+            f2i: HashMap::new(),
+            i2f: HashMap::from([(script_path.clone(), source)]),
+            folders: HashSet::new(),
+            roots: Vec::new(),
+            known: HashMap::new(),
+            known_dirs: HashSet::new(),
+            studio_tree: None,
+            outbox: Vec::new(),
+            seq: 0,
+        };
+        let tree = StudioNode {
+            name: "game".into(),
+            class_name: "DataModel".into(),
+            children: vec![
+                StudioNode {
+                    name: "ServerScriptService".into(),
+                    class_name: "ServerScriptService".into(),
+                    children: vec![StudioNode {
+                        name: SOURCE_FOLDER_NAME.into(),
+                        class_name: "Folder".into(),
+                        children: vec![StudioNode {
+                            name: "Functions".into(),
+                            class_name: "Folder".into(),
+                            children: vec![StudioNode {
+                                name: "Test".into(),
+                                class_name: "ModuleScript".into(),
+                                children: Vec::new(),
+                            }],
+                        }],
+                    }],
+                },
+                StudioNode {
+                    name: "Workspace".into(),
+                    class_name: "Workspace".into(),
+                    children: vec![StudioNode {
+                        name: "Baseplate".into(),
+                        class_name: "Part".into(),
+                        children: Vec::new(),
+                    }],
+                },
+            ],
+        };
+
+        state.update_sourcemap(tree.clone()).unwrap();
+        state.update_sourcemap(tree).unwrap();
+
+        let json: Value =
+            serde_json::from_slice(&fs::read(root.join("sourcemap.json")).unwrap()).unwrap();
+        assert_eq!(
+            json["children"][0]["children"][0]["children"][0]["children"][0]["filePaths"][0],
+            "src/functions/Test@server.luau"
+        );
+        assert_eq!(json["children"][1]["children"][0]["name"], "Baseplate");
+        assert_eq!(json["children"][1]["children"][0]["className"], "Part");
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -994,6 +1199,7 @@ mod tests {
             ]],
             known: HashMap::new(),
             known_dirs: HashSet::new(),
+            studio_tree: None,
             outbox: Vec::new(),
             seq: 0,
         };

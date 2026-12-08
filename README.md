@@ -1,8 +1,8 @@
 # Rice
 
 Rice is a standalone Roblox project builder and Studio sync tool. It reads `src/`, routes scripts
-using `rice.json`, writes its native `rice.project.json` manifest and `sourcemap.json`, and syncs
-project content directly with Roblox Studio through the Rice plugin. Rojo is not required.
+using `rice.json`, writes its native `rice.project.json` manifest, and syncs project content
+directly with Roblox Studio through the Rice plugin. Rojo is not required.
 
 ## Quick start
 
@@ -13,9 +13,8 @@ project, start the watcher, and start Studio sync with:
 cargo run --manifest-path "C:\path\to\tools\rice\Cargo.toml" -- --skip-install
 ```
 
-Rice creates any missing scaffold files, writes `rice.project.json` and `sourcemap.json`, watches
-source/config changes, and serves the Studio plugin at `http://127.0.0.1:34872`. Keep the process
-running while syncing.
+Rice creates any missing scaffold files, writes `rice.project.json`, watches source/config changes,
+and serves the Studio plugin at `http://127.0.0.1:34872`. Keep the process running while syncing.
 
 ## Roblox Studio plugin
 
@@ -31,9 +30,10 @@ changes then update Studio, and Studio script edits and new scripts are written 
 The initial snapshot is disk-authoritative: save Studio-only changes before connecting. The server
 binds to loopback only.
 
-Rice refreshes `sourcemap.json` whenever it regenerates the project manifest. It describes the
-DataModel hierarchy, script classes, and relative source file paths; empty non-script branches are
-omitted.
+While connected, the Studio plugin sends the full live DataModel hierarchy to Rice. Rice writes
+that tree to `sourcemap.json`, including non-script instances and relative source paths for
+Rice-synced scripts. The map refreshes when instances are added, removed, or renamed, and when Rice
+reloads the project manifest.
 
 New scripts created in a non-default route are written in the matching `src/` folder with a route
 tag, such as `src/functions/Test@server.luau`, so Rice can route them back to the same service.

@@ -3,6 +3,7 @@ local ScriptEditorService = game:GetService("ScriptEditorService")
 
 local DEFAULT_URL = "http://127.0.0.1:34872"
 local PUSH_DELAY = 0.2
+local SOURCEMAP_DELAY = 0.5
 
 local toolbar = plugin:CreateToolbar("Rice")
 local toggleButton = toolbar:CreateButton("RiceSync", "Connect to the local Rice sync server", "")
@@ -98,7 +99,9 @@ local suppressedInstances = setmetatable({}, { __mode = "k" })
 local watchedScripts = setmetatable({}, { __mode = "k" })
 local connections = {}
 local pushScheduled = false
+local sourcemapScheduled = false
 local connectionGeneration = 0
+local scheduleSourcemap
 
 local function setStatus(message, isError)
 	status.Text = message
@@ -270,6 +273,9 @@ local function queueChange(change)
 			setStatus("Studio change rejected: " .. table.concat(result.errors or {}, "; "), true)
 		else
 			setStatus("Connected - changes sent")
+			if scheduleSourcemap then
+				scheduleSourcemap()
+			end
 		end
 	end)
 end
@@ -570,6 +576,54 @@ local function mountChange(instance, operation)
 	end
 end
 
+local function sourcemapNode(instance)
+	local children = {}
+	for _, child in instance:GetChildren() do
+		table.insert(children, sourcemapNode(child))
+	end
+	return {
+		name = instance.Name,
+		className = instance.ClassName,
+		children = children,
+	}
+end
+
+local sourcemapNameConnections = setmetatable({}, { __mode = "k" })
+local function watchSourcemapInstance(instance)
+	if sourcemapNameConnections[instance] then
+		return
+	end
+	sourcemapNameConnections[instance] = instance:GetPropertyChangedSignal("Name"):Connect(function()
+		if connected and scheduleSourcemap then
+			scheduleSourcemap()
+		end
+	end)
+end
+
+scheduleSourcemap = function()
+	if not connected or sourcemapScheduled then
+		return
+	end
+	sourcemapScheduled = true
+	task.delay(SOURCEMAP_DELAY, function()
+		sourcemapScheduled = false
+		if not connected then
+			return
+		end
+
+		local ok, result = pcall(function()
+			return request("POST", "/sourcemap", { tree = sourcemapNode(game) })
+		end)
+		if not ok then
+			setStatus("Sourcemap update failed: " .. tostring(result), true)
+		elseif result.ok ~= true then
+			setStatus("Sourcemap rejected: " .. table.concat(result.errors or {}, "; "), true)
+		else
+			setStatus("Connected - sourcemap updated")
+		end
+	end)
+end
+
 local function connect()
 	if connected then
 		return
@@ -606,6 +660,7 @@ local function connect()
 		end
 
 		for _, descendant in game:GetDescendants() do
+			watchSourcemapInstance(descendant)
 			if pathFor(descendant) then
 				watchInstance(descendant)
 			end
@@ -613,12 +668,20 @@ local function connect()
 
 		table.insert(connections, game.DescendantAdded:Connect(function(instance)
 			if connected then
+				watchSourcemapInstance(instance)
 				mountChange(instance, "add")
+				scheduleSourcemap()
 			end
 		end))
 		table.insert(connections, game.DescendantRemoving:Connect(function(instance)
 			if connected then
 				mountChange(instance, "delete")
+				local nameConnection = sourcemapNameConnections[instance]
+				if nameConnection then
+					nameConnection:Disconnect()
+					sourcemapNameConnections[instance] = nil
+				end
+				scheduleSourcemap()
 			end
 		end))
 		table.insert(connections, ScriptEditorService.TextDocumentDidChange:Connect(function(document)
@@ -636,6 +699,7 @@ local function connect()
 		if applied then
 			setStatus("Connected to " .. tostring(snapshot.name or "project"))
 		end
+		scheduleSourcemap()
 		local pendingKey = next(queuedChanges)
 		if pendingKey then
 			queueChange(queuedChanges[pendingKey])
@@ -670,6 +734,10 @@ local function disconnect()
 		connection:Disconnect()
 	end
 	table.clear(connections)
+	for _, connection in sourcemapNameConnections do
+		connection:Disconnect()
+	end
+	table.clear(sourcemapNameConnections)
 	connectButton.Text = "Connect"
 	connectButton.BackgroundColor3 = Color3.fromRGB(52, 126, 87)
 	setStatus("Not connected")
