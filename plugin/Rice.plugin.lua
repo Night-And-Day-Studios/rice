@@ -1,758 +1,664 @@
 local HttpService = game:GetService("HttpService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 
-local DEFAULT_URL = "http://127.0.0.1:34872"
-local PUSH_DELAY = 0.2
-local SOURCEMAP_DELAY = 0.5
+local SERVER_URL = "http://127.0.0.1:37621"
+local TOKEN = "PASTE_TOKEN_FROM_RICE"
+local PLUGIN_ID = "rice-studio-plugin-v1"
+local SNAPSHOT_CHUNK_SIZE = 40
+local POLL_INTERVAL = 0.5
 
 local toolbar = plugin:CreateToolbar("Rice")
-local toggleButton = toolbar:CreateButton("RiceSync", "Connect to the local Rice sync server", "")
-toggleButton.ClickableWhenViewportHidden = true
-
-local widgetInfo = DockWidgetPluginGuiInfo.new(
-	Enum.InitialDockState.Float,
-	false,
-	false,
-	360,
-	190,
-	320,
-	170
+local connectButton = toolbar:CreateButton(
+	"RiceConnect",
+	"Connect to the local Rice server",
+	""
 )
-local widget = plugin:CreateDockWidgetPluginGuiAsync("RiceSyncWidget", widgetInfo)
-widget.Title = "Rice Sync"
 
-local panel = Instance.new("Frame")
-panel.Name = "Panel"
-panel.Size = UDim2.fromScale(1, 1)
-panel.BackgroundColor3 = Color3.fromRGB(35, 38, 45)
-panel.BorderSizePixel = 0
-panel.Parent = widget
+local propertyNames = {
+	"Archivable",
+	"Disabled",
+	"RunContext",
+	"Value",
+	"Anchored",
+	"CanCollide",
+	"CanTouch",
+	"CanQuery",
+	"CastShadow",
+	"Transparency",
+	"Reflectance",
+	"Color",
+	"Size",
+	"Position",
+	"Orientation",
+	"CFrame",
+	"Material",
+	"Shape",
+	"Enabled",
+	"ResetOnSpawn",
+	"ClockTime",
+	"Brightness",
+	"GlobalShadows",
+	"Ambient",
+	"OutdoorAmbient",
+	"DisplayOrder",
+	"IgnoreGuiInset",
+	"ZIndexBehavior",
+	"Text",
+	"TextColor3",
+	"BackgroundColor3",
+	"Visible",
+	"LayoutOrder",
+}
 
-local padding = Instance.new("UIPadding")
-padding.PaddingTop = UDim.new(0, 14)
-padding.PaddingBottom = UDim.new(0, 14)
-padding.PaddingLeft = UDim.new(0, 14)
-padding.PaddingRight = UDim.new(0, 14)
-padding.Parent = panel
+local ids = setmetatable({}, { __mode = "k" })
+local observed = setmetatable({}, { __mode = "k" })
+local observedProperties = setmetatable({}, { __mode = "k" })
+local running = false
 
-local title = Instance.new("TextLabel")
-title.BackgroundTransparency = 1
-title.Size = UDim2.new(1, 0, 0, 24)
-title.Font = Enum.Font.BuilderSansBold
-title.Text = "Rice Studio Sync"
-title.TextColor3 = Color3.fromRGB(240, 242, 247)
-title.TextSize = 17
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Parent = panel
-
-local endpoint = Instance.new("TextBox")
-endpoint.Name = "Endpoint"
-endpoint.Position = UDim2.fromOffset(0, 38)
-endpoint.Size = UDim2.new(1, 0, 0, 34)
-endpoint.BackgroundColor3 = Color3.fromRGB(49, 54, 64)
-endpoint.BorderSizePixel = 0
-endpoint.ClearTextOnFocus = false
-endpoint.Font = Enum.Font.BuilderSans
-endpoint.PlaceholderText = "http://127.0.0.1:34872"
-endpoint.Text = plugin:GetSetting("RiceSyncUrl") or DEFAULT_URL
-endpoint.TextColor3 = Color3.fromRGB(240, 242, 247)
-endpoint.TextSize = 14
-endpoint.TextXAlignment = Enum.TextXAlignment.Left
-endpoint.Parent = panel
-
-local endpointPadding = Instance.new("UIPadding")
-endpointPadding.PaddingLeft = UDim.new(0, 10)
-endpointPadding.PaddingRight = UDim.new(0, 10)
-endpointPadding.Parent = endpoint
-
-local connectButton = Instance.new("TextButton")
-connectButton.Name = "Connect"
-connectButton.Position = UDim2.fromOffset(0, 82)
-connectButton.Size = UDim2.new(0, 112, 0, 34)
-connectButton.BackgroundColor3 = Color3.fromRGB(52, 126, 87)
-connectButton.BorderSizePixel = 0
-connectButton.Font = Enum.Font.BuilderSansBold
-connectButton.Text = "Connect"
-connectButton.TextColor3 = Color3.new(1, 1, 1)
-connectButton.TextSize = 14
-connectButton.Parent = panel
-
-local status = Instance.new("TextLabel")
-status.Name = "Status"
-status.Position = UDim2.fromOffset(124, 82)
-status.Size = UDim2.new(1, -124, 0, 34)
-status.BackgroundTransparency = 1
-status.Font = Enum.Font.BuilderSans
-status.Text = "Not connected"
-status.TextColor3 = Color3.fromRGB(170, 179, 194)
-status.TextSize = 13
-status.TextWrapped = true
-status.TextXAlignment = Enum.TextXAlignment.Left
-status.Parent = panel
-
-local connected = false
-local sequence = 0
-local mounts = {}
-local queuedChanges = {}
-local sourceEchoes = setmetatable({}, { __mode = "k" })
-local suppressedInstances = setmetatable({}, { __mode = "k" })
-local watchedScripts = setmetatable({}, { __mode = "k" })
-local connections = {}
-local pushScheduled = false
-local sourcemapScheduled = false
-local connectionGeneration = 0
-local scheduleSourcemap
-
-local function setStatus(message, isError)
-	status.Text = message
-	status.TextColor3 = if isError
-		then Color3.fromRGB(255, 139, 139)
-		else Color3.fromRGB(170, 210, 183)
+local function encodeValue(value)
+	local kind = typeof(value)
+	if kind == "string" or kind == "number" or kind == "boolean" then
+		return value
+	elseif kind == "Vector2" then
+		return { __riceType = kind, x = value.X, y = value.Y }
+	elseif kind == "Vector3" then
+		return { __riceType = kind, x = value.X, y = value.Y, z = value.Z }
+	elseif kind == "Color3" then
+		return { __riceType = kind, r = value.R, g = value.G, b = value.B }
+	elseif kind == "UDim" then
+		return { __riceType = kind, scale = value.Scale, offset = value.Offset }
+	elseif kind == "UDim2" then
+		return {
+			__riceType = kind,
+			xScale = value.X.Scale,
+			xOffset = value.X.Offset,
+			yScale = value.Y.Scale,
+			yOffset = value.Y.Offset,
+		}
+	elseif kind == "CFrame" then
+		return { __riceType = kind, components = { value:GetComponents() } }
+	elseif kind == "BrickColor" then
+		return { __riceType = kind, name = value.Name, number = value.Number }
+	elseif kind == "EnumItem" then
+		return {
+			__riceType = kind,
+			enum = tostring(value.EnumType):gsub("^Enum%.", ""),
+			name = value.Name,
+			number = value.Value,
+		}
+	end
+	return nil
 end
 
-local function baseUrl()
-	return string.gsub(endpoint.Text, "/+$", "")
+local function enumForProperty(propertyName)
+	local propertyEnums = {
+		Material = "Material",
+		Shape = "PartType",
+		RunContext = "RunContext",
+		TopSurface = "SurfaceType",
+		BottomSurface = "SurfaceType",
+		Font = "Font",
+		ZIndexBehavior = "ZIndexBehavior",
+		TextTruncate = "TextTruncate",
+		TextXAlignment = "TextXAlignment",
+		TextYAlignment = "TextYAlignment",
+	}
+	return propertyEnums[propertyName]
+end
+
+local function isColorProperty(propertyName, className)
+	return propertyName == "Color"
+		or propertyName == "Ambient"
+		or propertyName == "OutdoorAmbient"
+		or propertyName == "TextColor3"
+		or propertyName == "BackgroundColor3"
+		or propertyName == "BorderColor3"
+		or propertyName == "ImageColor3"
+		or (propertyName == "Value" and className == "Color3Value")
+end
+
+local function decodeValue(value, propertyName, className)
+	if type(value) ~= "table" or value.__riceType == nil then
+		if type(value) == "table" and value.Enum ~= nil then
+			local enumName = enumForProperty(propertyName)
+			local enumType = enumName and Enum[enumName]
+			if enumType ~= nil then
+				for _, item in ipairs(enumType:GetEnumItems()) do
+					if item.Value == value.Enum then
+						return item
+					end
+				end
+			end
+		elseif type(value) == "table" and value.BrickColor ~= nil then
+			return BrickColor.new(value.BrickColor)
+		elseif type(value) == "table" and #value == 12 and propertyName == "CFrame" then
+			return CFrame.new(table.unpack(value))
+		elseif type(value) == "table" and #value == 4 then
+			return UDim2.new(value[1], value[2], value[3], value[4])
+		elseif type(value) == "table" and #value == 3 then
+			if isColorProperty(propertyName, className) then
+				return Color3.new(value[1], value[2], value[3])
+			end
+			return Vector3.new(value[1], value[2], value[3])
+		elseif type(value) == "table" and #value == 2 then
+			if propertyName == "Padding" or propertyName == "CornerRadius" then
+				return UDim.new(value[1], value[2])
+			end
+			return Vector2.new(value[1], value[2])
+		end
+		return value
+	end
+	local kind = value.__riceType
+	if kind == "Vector2" then
+		return Vector2.new(value.x, value.y)
+	elseif kind == "Vector3" then
+		return Vector3.new(value.x, value.y, value.z)
+	elseif kind == "Color3" then
+		return Color3.new(value.r, value.g, value.b)
+	elseif kind == "UDim" then
+		return UDim.new(value.scale, value.offset)
+	elseif kind == "UDim2" then
+		return UDim2.new(value.xScale, value.xOffset, value.yScale, value.yOffset)
+	elseif kind == "CFrame" then
+		return CFrame.new(table.unpack(value.components))
+	elseif kind == "BrickColor" then
+		return BrickColor.new(value.number or value.name)
+	elseif kind == "EnumItem" then
+		local enumType = Enum[value.enum]
+		if enumType == nil then
+			error("unknown Enum type " .. tostring(value.enum))
+		end
+		if value.name ~= nil then
+			return enumType[value.name]
+		end
+		for _, item in ipairs(enumType:GetEnumItems()) do
+			if item.Value == value.number then
+				return item
+			end
+		end
+		error("unknown enum value " .. tostring(value.number))
+	end
+	return value
 end
 
 local function request(method, path, body)
-	local options = {
-		Url = baseUrl() .. path,
+	local response = HttpService:RequestAsync({
+		Url = SERVER_URL .. path,
 		Method = method,
-		Headers = {},
-	}
-	if body ~= nil then
-		options.Headers["Content-Type"] = "application/json"
-		options.Body = HttpService:JSONEncode(body)
-	end
-
-	local response = HttpService:RequestAsync(options)
+		Headers = {
+			["Content-Type"] = "application/json",
+			["Authorization"] = "Bearer " .. TOKEN,
+		},
+		Body = body and HttpService:JSONEncode(body) or nil,
+	})
 	if not response.Success then
-		error(string.format("HTTP %d: %s", response.StatusCode, response.StatusMessage))
+		error(("Rice HTTP %d: %s"):format(response.StatusCode, response.Body))
+	end
+	if response.Body == "" then
+		return {}
 	end
 	return HttpService:JSONDecode(response.Body)
 end
 
-local function isScript(instance)
-	return instance:IsA("Script") or instance:IsA("LocalScript") or instance:IsA("ModuleScript")
-end
-
-local function isProjectContainer(instance)
-	if instance:IsA("Folder") then
-		return true
+local function instanceId(instance)
+	local id = ids[instance]
+	if id == nil then
+		id = HttpService:GenerateGUID(false)
+		ids[instance] = id
 	end
-
-	return table.find({
-		"StarterPlayerScripts",
-		"StarterCharacterScripts",
-		"StarterGear",
-		"StarterPack",
-		"StarterGui",
-	}, instance.ClassName) ~= nil
+	return id
 end
 
-local function kindFor(instance)
-	if instance:IsA("Script") then
-		return "server"
-	elseif instance:IsA("LocalScript") then
-		return "client"
+local function observe(instance)
+	if observed[instance] then
+		return
 	end
-	return "module"
-end
-
-local function readSource(script)
-	local ok, source = pcall(function()
-		return ScriptEditorService:GetEditorSource(script)
+	observed[instance] = true
+	observedProperties[instance] = {}
+	instance.Changed:Connect(function(propertyName)
+		if type(propertyName) ~= "string" then
+			return
+		end
+		local ok, value = pcall(function()
+			return instance[propertyName]
+		end)
+		if ok then
+			local encoded = encodeValue(value)
+			if encoded ~= nil then
+				observedProperties[instance][propertyName] = encoded
+			end
+		end
 	end)
-	if ok then
+end
+
+local function readSource(instance)
+	if not instance:IsA("LuaSourceContainer") then
+		return nil
+	end
+	local ok, source = pcall(function()
+		return ScriptEditorService:GetEditorSource(instance)
+	end)
+	if not ok then
+		ok, source = pcall(function()
+			return instance.Source
+		end)
+	end
+	if ok and type(source) == "string" then
 		return source
 	end
-	return script.Source
+	error("could not read script source for " .. instance:GetFullName())
 end
 
-local function pathFor(instance)
+local function pathOf(instance)
 	local path = {}
 	local current = instance
-	while current and current ~= game do
+	while current ~= nil and current ~= game do
 		table.insert(path, 1, current.Name)
 		current = current.Parent
 	end
 	if current ~= game then
 		return nil
 	end
-
-	for _, mount in mounts do
-		if #path >= #mount then
-			local matches = true
-			for index, segment in mount do
-				if path[index] ~= segment then
-					matches = false
-					break
-				end
-			end
-			if matches then
-				return path
-			end
-		end
-	end
-	return nil
+	return path
 end
 
-local function pathKey(path)
-	return table.concat(path, "\0")
-end
-
-local function samePath(left, right)
-	if #left ~= #right then
-		return false
-	end
-	for index, segment in left do
-		if segment ~= right[index] then
-			return false
-		end
-	end
-	return true
-end
-
-local function queueChange(change)
-	if not connected then
-		return
-	end
-	queuedChanges[pathKey(change.path)] = change
-	if pushScheduled then
-		return
+local function capture(instance)
+	observe(instance)
+	local path = pathOf(instance)
+	if path == nil then
+		return nil
 	end
 
-	pushScheduled = true
-	task.delay(PUSH_DELAY, function()
-		pushScheduled = false
-		if not connected or next(queuedChanges) == nil then
-			return
-		end
-
-		local batch = {}
-		for _, queued in queuedChanges do
-			table.insert(batch, queued)
-		end
-		local priority = { delete = 1, mkdir = 2, write = 3 }
-		table.sort(batch, function(left, right)
-			local leftPriority = priority[left.op] or 4
-			local rightPriority = priority[right.op] or 4
-			if leftPriority ~= rightPriority then
-				return leftPriority < rightPriority
-			end
-			if left.op == "delete" then
-				return #left.path > #right.path
-			end
-			return #left.path < #right.path
+	local properties = {}
+	for _, propertyName in ipairs(propertyNames) do
+		local ok, value = pcall(function()
+			return instance[propertyName]
 		end)
-		table.clear(queuedChanges)
-		local ok, result = pcall(function()
-			return request("POST", "/push", { changes = batch })
-		end)
-		if not ok then
-			for _, change in batch do
-				local key = pathKey(change.path)
-				if queuedChanges[key] == nil then
-					queuedChanges[key] = change
-				end
-			end
-			setStatus("Push failed: " .. tostring(result), true)
-			task.delay(2, function()
-				local pendingKey = next(queuedChanges)
-				if connected and pendingKey then
-					queueChange(queuedChanges[pendingKey])
-				end
-			end)
-		elseif result.ok ~= true then
-			for _, change in batch do
-				local key = pathKey(change.path)
-				if queuedChanges[key] == nil then
-					queuedChanges[key] = change
-				end
-			end
-			setStatus("Studio change rejected: " .. table.concat(result.errors or {}, "; "), true)
-		else
-			setStatus("Connected - changes sent")
-			if scheduleSourcemap then
-				scheduleSourcemap()
+		if ok then
+			local encoded = encodeValue(value)
+			if encoded ~= nil then
+				properties[propertyName] = encoded
 			end
 		end
-	end)
-end
+	end
+	for propertyName, value in pairs(observedProperties[instance]) do
+		properties[propertyName] = value
+	end
 
-local function queueScriptAt(script, path, forceWrite)
-	local ok, source = pcall(readSource, script)
-	if not ok then
-		setStatus("Cannot read " .. script:GetFullName() .. ": " .. tostring(source), true)
-		return
-	end
-	if not forceWrite and sourceEchoes[script] == source then
-		sourceEchoes[script] = nil
-		return
-	end
-	queueChange({
-		op = "write",
+	return {
+		id = instanceId(instance),
 		path = path,
-		kind = kindFor(script),
-		source = source,
-	})
+		className = instance.ClassName,
+		properties = properties,
+		source = readSource(instance),
+	}
 end
 
-local function queueScript(script)
-	local path = pathFor(script)
-	if not path then
-		return
-	end
-	queueScriptAt(script, path)
-end
-
-local trackedPaths = setmetatable({}, { __mode = "k" })
-local watchedInstances = setmetatable({}, { __mode = "k" })
-local watchInstance
-
-local function syncRenamedSubtree(instance)
-	local oldRoot = trackedPaths[instance]
-	local newRoot = pathFor(instance)
-	if not oldRoot or not newRoot or samePath(oldRoot, newRoot) then
-		return
-	end
-
-	local affected = { instance }
-	if instance:IsA("Folder") or isScript(instance) then
-		for _, descendant in instance:GetDescendants() do
-			table.insert(affected, descendant)
-		end
-	end
-
-	for _, changedInstance in affected do
-		local oldPath = trackedPaths[changedInstance]
-		local newPath = pathFor(changedInstance)
-		if not oldPath or not newPath then
-			continue
-		end
-
-		queueChange({
-			op = "delete",
-			path = oldPath,
-			kind = if changedInstance:IsA("Folder") then "folder" else kindFor(changedInstance),
-		})
-		trackedPaths[changedInstance] = newPath
-		if changedInstance:IsA("Folder") then
-			queueChange({ op = "mkdir", path = newPath, kind = "folder" })
-		elseif isScript(changedInstance) then
-			queueScriptAt(changedInstance, newPath, true)
-		end
-	end
-end
-
-local function watchScript(script)
-	if watchedScripts[script] then
-		return
-	end
-	watchedScripts[script] = true
-	pcall(function()
-		script:GetPropertyChangedSignal("Source"):Connect(function()
-			if connected then
-				queueScript(script)
+local function collect()
+	local instances = {}
+	local failures = {}
+	local function visit(instance)
+		local ok, snapshot = pcall(capture, instance)
+		if ok and snapshot ~= nil then
+			table.insert(instances, snapshot)
+			local childrenOk, children = pcall(function()
+				return instance:GetChildren()
+			end)
+			if childrenOk then
+				for _, child in ipairs(children) do
+					visit(child)
+				end
+			else
+				table.insert(failures, tostring(children))
 			end
-		end)
-		script:GetPropertyChangedSignal("Name"):Connect(function()
-			if connected then
-				syncRenamedSubtree(script)
-			end
-		end)
+		elseif not ok then
+			table.insert(failures, tostring(snapshot))
+		end
+	end
+	local childrenOk, children = pcall(function()
+		return game:GetChildren()
 	end)
+	if childrenOk then
+		for _, child in ipairs(children) do
+			visit(child)
+		end
+	else
+		table.insert(failures, tostring(children))
+	end
+	table.sort(instances, function(left, right)
+		local leftPath = table.concat(left.path, "\0")
+		local rightPath = table.concat(right.path, "\0")
+		if leftPath == rightPath then
+			return left.id < right.id
+		end
+		return leftPath < rightPath
+	end)
+	local byId = {}
+	for _, instance in ipairs(instances) do
+		byId[instance.id] = instance
+	end
+	return byId, instances, failures
 end
 
-watchInstance = function(instance)
-	if watchedInstances[instance] then
-		return
+local function collectChecked()
+	local byId, instances, failures = collect()
+	if #failures > 0 then
+		error("incomplete Studio snapshot: " .. table.concat(failures, "; "))
 	end
-	if not instance:IsA("Folder") and not isScript(instance) then
-		return
-	end
-	watchedInstances[instance] = true
-	trackedPaths[instance] = pathFor(instance)
-	if isScript(instance) then
-		watchScript(instance)
-	elseif instance:IsA("Folder") then
-		instance:GetPropertyChangedSignal("Name"):Connect(function()
-			if connected then
-				syncRenamedSubtree(instance)
-			end
-		end)
-	end
+	return byId, instances
 end
 
-local function findPath(path)
+local function stableValue(value)
+	if type(value) ~= "table" then
+		return HttpService:JSONEncode(value)
+	end
+	local keys = {}
+	for key in pairs(value) do
+		table.insert(keys, key)
+	end
+	table.sort(keys, function(left, right)
+		return tostring(left) < tostring(right)
+	end)
+	local parts = {}
+	for _, key in ipairs(keys) do
+		table.insert(parts, HttpService:JSONEncode(tostring(key)) .. ":" .. stableValue(value[key]))
+	end
+	return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function diff(previous, current)
+	local changes = {}
+	for id, old in pairs(previous) do
+		if current[id] == nil then
+			table.insert(changes, { action = "delete", id = id, path = old.path })
+		end
+	end
+	for id, instance in pairs(current) do
+		local old = previous[id]
+		if old == nil or stableValue(old) ~= stableValue(instance) then
+			table.insert(changes, { action = "upsert", instance = instance })
+		end
+	end
+	table.sort(changes, function(left, right)
+		local leftPath = left.instance and table.concat(left.instance.path, "\0") or table.concat(left.path, "\0")
+		local rightPath = right.instance and table.concat(right.instance.path, "\0") or table.concat(right.path, "\0")
+		return leftPath < rightPath
+	end)
+	return changes
+end
+
+local function resolvePath(path)
 	if #path == 0 then
 		return nil
 	end
-	local ok, current = pcall(function()
-		return game:GetService(path[1])
-	end)
-	if not ok then
-		return nil
+	local current = game:FindFirstChild(path[1])
+	if current == nil then
+		local ok, service = pcall(function()
+			return game:GetService(path[1])
+		end)
+		if ok then
+			current = service
+		end
 	end
 	for index = 2, #path do
-		current = current:FindFirstChild(path[index])
-		if not current then
+		if current == nil then
 			return nil
 		end
+		current = current:FindFirstChild(path[index])
 	end
 	return current
 end
 
-local function parentFor(path)
-	if #path < 2 then
-		error("Cannot create a DataModel root")
+local function ensureParent(path)
+	if #path == 1 then
+		return game
 	end
-	local ok, current = pcall(function()
-		return game:GetService(path[1])
-	end)
-	if not ok then
-		error("Unknown service: " .. tostring(path[1]))
+	local current = game:FindFirstChild(path[1])
+	if current == nil then
+		local ok, service = pcall(function()
+			return game:GetService(path[1])
+		end)
+		if not ok then
+			error("cannot resolve DataModel service " .. path[1])
+		end
+		current = service
 	end
-
-	for index = 2, #path do
+	for index = 2, #path - 1 do
 		local child = current:FindFirstChild(path[index])
-		if not child then
+		if child == nil then
 			child = Instance.new("Folder")
 			child.Name = path[index]
-			suppressedInstances[child] = true
 			child.Parent = current
-		end
-		if index < #path and not isProjectContainer(child) then
-			error(path[index] .. " cannot contain Rice project entries")
 		end
 		current = child
 	end
 	return current
 end
 
-local function createScript(kind)
-	if kind == "server" then
-		return Instance.new("Script")
-	elseif kind == "client" then
-		return Instance.new("LocalScript")
-	elseif kind == "module" then
-		return Instance.new("ModuleScript")
-	end
-	error("Unsupported script kind: " .. tostring(kind))
-end
-
-local function setScriptSource(script, source)
-	sourceEchoes[script] = source
+local function setSource(instance, source)
 	local ok, err = pcall(function()
-		ScriptEditorService:UpdateSourceAsync(script, function()
+		ScriptEditorService:UpdateSourceAsync(instance, function()
 			return source
 		end)
 	end)
 	if not ok then
-		local fallbackOk, fallbackError = pcall(function()
-			script.Source = source
+		ok, err = pcall(function()
+			instance.Source = source
 		end)
-		if not fallbackOk then
-			sourceEchoes[script] = nil
-			error(tostring(err) .. "; fallback failed: " .. tostring(fallbackError))
-		end
+	end
+	if not ok then
+		error("could not update script source: " .. tostring(err))
 	end
 end
 
-local function suppressSubtree(instance)
-	suppressedInstances[instance] = true
-	for _, descendant in instance:GetDescendants() do
-		suppressedInstances[descendant] = true
-	end
-end
-
-local function applyChange(change)
-	local path = change.path
-	if type(path) ~= "table" or #path == 0 then
-		error("Invalid instance path")
-	end
-
-	if change.op == "delete" then
-		local existing = findPath(path)
-		if existing then
-			suppressSubtree(existing)
+local function apply(operation)
+	local path = operation.path
+	if operation.action == "delete" then
+		local existing = resolvePath(path)
+		if existing ~= nil then
 			existing:Destroy()
 		end
 		return
 	end
+	if operation.action ~= "upsert" then
+		error("unknown filesystem operation " .. tostring(operation.action))
+	end
 
-	if change.op == "mkdir" then
-		local existing = findPath(path)
-		if existing then
-			if not existing:IsA("Folder") then
-				error(table.concat(path, ".") .. " already exists and is not a Folder")
-			end
-			return
+	local className = operation.className
+	local existing = resolvePath(path)
+	if existing ~= nil and existing.ClassName ~= className then
+		existing:Destroy()
+		existing = nil
+	end
+	if existing == nil then
+		local ok, instanceOrError = pcall(Instance.new, className)
+		if not ok then
+			error("cannot create " .. tostring(className) .. ": " .. tostring(instanceOrError))
 		end
-		local folder = Instance.new("Folder")
-		folder.Name = path[#path]
-		suppressedInstances[folder] = true
-		local parentPath = table.clone(path)
-		table.remove(parentPath)
-		folder.Parent = parentFor(parentPath)
-		return
+		existing = instanceOrError
+		existing.Name = path[#path]
+		existing.Parent = ensureParent(path)
 	end
 
-	if change.op ~= "write" then
-		error("Unsupported operation: " .. tostring(change.op))
+	for propertyName, encoded in pairs(operation.properties or {}) do
+		if propertyName ~= "Name" and propertyName ~= "Parent" then
+			local value = decodeValue(encoded, propertyName, className)
+			local ok, err = pcall(function()
+				existing[propertyName] = value
+			end)
+			if not ok then
+				error(("cannot set %s.%s: %s"):format(className, propertyName, tostring(err)))
+			end
+		end
 	end
-
-	local classByKind = {
-		server = "Script",
-		client = "LocalScript",
-		module = "ModuleScript",
-	}
-	local wantedClass = classByKind[change.kind]
-	if not wantedClass or type(change.source) ~= "string" then
-		error("Invalid script payload")
+	if operation.source ~= nil then
+		setSource(existing, operation.source)
 	end
-
-	local parentPath = table.clone(path)
-	local name = table.remove(parentPath)
-	local parent = parentFor(parentPath)
-	local script = parent:FindFirstChild(name)
-	if script and script.ClassName ~= wantedClass then
-		suppressSubtree(script)
-		script:Destroy()
-		script = nil
-	end
-	if not script then
-		script = createScript(change.kind)
-		script.Name = name
-		suppressedInstances[script] = true
-		script.Parent = parent
-	end
-	setScriptSource(script, change.source)
-	watchScript(script)
 end
 
-local function applyChanges(changes)
-	local failures = {}
-	for _, change in changes do
-		local ok, err = pcall(applyChange, change)
-		if not ok then
-			table.insert(failures, table.concat(change.path or {}, ".") .. ": " .. tostring(err))
-		end
-	end
-	if #failures > 0 then
-		setStatus("Sync issue: " .. table.concat(failures, "; "), true)
+local function samePath(left, right)
+	if #left ~= #right then
 		return false
+	end
+	for index = 1, #left do
+		if left[index] ~= right[index] then
+			return false
+		end
 	end
 	return true
 end
 
-local function mountChange(instance, operation)
-	if suppressedInstances[instance] then
-		suppressedInstances[instance] = nil
-		if instance.Parent and (instance:IsA("Folder") or isScript(instance)) then
-			watchInstance(instance)
-		end
-		return
+local function canApplyWithoutOverwritingStudio(queued, current)
+	local expected = queued.expected
+	if expected ~= nil then
+		local actual = current[expected.id]
+		return actual ~= nil and stableValue(actual) == stableValue(expected)
 	end
-	local path = pathFor(instance)
-	if not path then
-		return
-	end
-
-	if instance:IsA("Folder") then
-		watchInstance(instance)
-		queueChange({
-			op = if operation == "delete" then "delete" else "mkdir",
-			path = path,
-			kind = "folder",
-		})
-	elseif isScript(instance) then
-		if operation == "delete" then
-			queueChange({ op = "delete", path = path, kind = kindFor(instance) })
-		else
-			watchScript(instance)
-			queueScript(instance)
+	for _, instance in pairs(current) do
+		if samePath(instance.path, queued.operation.path) then
+			return false
 		end
 	end
+	return true
 end
 
-local function sourcemapNode(instance)
-	local children = {}
-	for _, child in instance:GetChildren() do
-		table.insert(children, sourcemapNode(child))
+local function conflictingStudioChanges(operations, current)
+	local changes = {}
+	local added = {}
+	local conflict = false
+	for _, queued in ipairs(operations) do
+		if not canApplyWithoutOverwritingStudio(queued, current) then
+			conflict = true
+			local expected = queued.expected
+			if expected ~= nil then
+				local actual = current[expected.id]
+				if actual ~= nil and not added[actual.id] then
+					table.insert(changes, { action = "upsert", instance = actual })
+					added[actual.id] = true
+				elseif actual == nil then
+					table.insert(changes, {
+						action = "delete",
+						id = expected.id,
+						path = expected.path,
+					})
+				end
+			end
+			for id, instance in pairs(current) do
+				if samePath(instance.path, queued.operation.path) and not added[id] then
+					table.insert(changes, { action = "upsert", instance = instance })
+					added[id] = true
+				end
+			end
+		end
 	end
-	return {
-		name = instance.Name,
-		className = instance.ClassName,
-		children = children,
-	}
+	return changes, conflict
 end
 
-local sourcemapNameConnections = setmetatable({}, { __mode = "k" })
-local function watchSourcemapInstance(instance)
-	if sourcemapNameConnections[instance] then
-		return
+local function postStudioChanges(sessionId, revision, changes)
+	if #changes == 0 then
+		return revision
 	end
-	sourcemapNameConnections[instance] = instance:GetPropertyChangedSignal("Name"):Connect(function()
-		if connected and scheduleSourcemap then
-			scheduleSourcemap()
-		end
-	end)
+	revision += 1
+	request("POST", "/api/v1/studio/changes", {
+		sessionId = sessionId,
+		pluginId = PLUGIN_ID,
+		revision = revision,
+		changes = changes,
+	})
+	return revision
 end
 
-scheduleSourcemap = function()
-	if not connected or sourcemapScheduled then
-		return
+local function chunksOf(instances, size)
+	local chunks = {}
+	for first = 1, #instances, size do
+		local chunk = {}
+		for index = first, math.min(first + size - 1, #instances) do
+			table.insert(chunk, instances[index])
+		end
+		table.insert(chunks, chunk)
 	end
-	sourcemapScheduled = true
-	task.delay(SOURCEMAP_DELAY, function()
-		sourcemapScheduled = false
-		if not connected then
-			return
-		end
-
-		local ok, result = pcall(function()
-			return request("POST", "/sourcemap", { tree = sourcemapNode(game) })
-		end)
-		if not ok then
-			setStatus("Sourcemap update failed: " .. tostring(result), true)
-		elseif result.ok ~= true then
-			setStatus("Sourcemap rejected: " .. table.concat(result.errors or {}, "; "), true)
-		else
-			setStatus("Connected - sourcemap updated")
-		end
-	end)
+	return chunks
 end
 
 local function connect()
-	if connected then
+	if TOKEN == "PASTE_TOKEN_FROM_RICE" then
+		error("paste the token printed by `rice serve` into this plugin file")
+	end
+
+	local previous, instances = collectChecked()
+	local chunks = chunksOf(instances, SNAPSHOT_CHUNK_SIZE)
+	local connection = request("POST", "/api/v1/connect", {
+		pluginId = PLUGIN_ID,
+		chunks = #chunks,
+	})
+	for index, chunk in ipairs(chunks) do
+		request("POST", "/api/v1/snapshot", {
+			sessionId = connection.sessionId,
+			index = index - 1,
+			instances = chunk,
+		})
+	end
+	local ready = request("POST", "/api/v1/ready", {
+		sessionId = connection.sessionId,
+	})
+	local cursor = ready.cursor or 0
+	local revision = 0
+	print("Rice connected. Studio is authoritative for the initial sync.")
+
+	while running do
+		local current = collectChecked()
+		local changes = diff(previous, current)
+		if #changes > 0 then
+			revision = postStudioChanges(connection.sessionId, revision, changes)
+			previous = current
+		end
+
+		local response = request(
+			"GET",
+			("/api/v1/poll?session_id=%s&cursor=%d"):format(connection.sessionId, cursor)
+		)
+		if response.reset then
+			error("Rice command history expired; reconnect the plugin to take a new Studio snapshot")
+		end
+		local beforeApply = collectChecked()
+		local racedStudioChanges = diff(current, beforeApply)
+		if #racedStudioChanges > 0 then
+			revision = postStudioChanges(connection.sessionId, revision, racedStudioChanges)
+			previous = beforeApply
+		else
+			local operations = response.operations or {}
+			local studioChanges, conflict = conflictingStudioChanges(operations, beforeApply)
+			if conflict then
+				revision = postStudioChanges(connection.sessionId, revision, studioChanges)
+				previous = beforeApply
+			else
+				for _, queued in ipairs(operations) do
+					apply(queued.operation)
+				end
+				cursor = response.cursor or cursor
+				previous = beforeApply
+			end
+		end
+		task.wait(POLL_INTERVAL)
+	end
+end
+
+connectButton.Click:Connect(function()
+	if running then
+		running = false
+		connectButton:SetActive(false)
+		print("Rice disconnected.")
 		return
 	end
-	connected = true
-	connectionGeneration += 1
-	local generation = connectionGeneration
-	connectButton.Text = "Disconnect"
-	connectButton.BackgroundColor3 = Color3.fromRGB(145, 68, 68)
-	plugin:SetSetting("RiceSyncUrl", endpoint.Text)
 
+	running = true
+	connectButton:SetActive(true)
 	task.spawn(function()
-		local ok, snapshot = pcall(function()
-			return request("GET", "/snapshot")
-		end)
-		if generation ~= connectionGeneration then
-			return
-		end
+		local ok, err = pcall(connect)
+		running = false
+		connectButton:SetActive(false)
 		if not ok then
-			connected = false
-			connectButton.Text = "Connect"
-			connectButton.BackgroundColor3 = Color3.fromRGB(52, 126, 87)
-			setStatus("Connection failed: " .. tostring(snapshot), true)
-			return
-		end
-		if generation ~= connectionGeneration then
-			return
-		end
-		mounts = snapshot.mounts or {}
-		sequence = snapshot.seq or 0
-		local applied = applyChanges(snapshot.changes or {})
-		if not connected then
-			return
-		end
-
-		for _, descendant in game:GetDescendants() do
-			watchSourcemapInstance(descendant)
-			if pathFor(descendant) then
-				watchInstance(descendant)
-			end
-		end
-
-		table.insert(connections, game.DescendantAdded:Connect(function(instance)
-			if connected then
-				watchSourcemapInstance(instance)
-				mountChange(instance, "add")
-				scheduleSourcemap()
-			end
-		end))
-		table.insert(connections, game.DescendantRemoving:Connect(function(instance)
-			if connected then
-				mountChange(instance, "delete")
-				local nameConnection = sourcemapNameConnections[instance]
-				if nameConnection then
-					nameConnection:Disconnect()
-					sourcemapNameConnections[instance] = nil
-				end
-				scheduleSourcemap()
-			end
-		end))
-		table.insert(connections, ScriptEditorService.TextDocumentDidChange:Connect(function(document)
-			if not connected then
-				return
-			end
-			local success, script = pcall(function()
-				return document:GetScript()
-			end)
-			if success and script and pathFor(script) then
-				queueScript(script)
-			end
-		end))
-
-		if applied then
-			setStatus("Connected to " .. tostring(snapshot.name or "project"))
-		end
-		scheduleSourcemap()
-		local pendingKey = next(queuedChanges)
-		if pendingKey then
-			queueChange(queuedChanges[pendingKey])
-		end
-		while connected and generation == connectionGeneration do
-			local pollOk, update = pcall(function()
-				return request("GET", "/poll?since=" .. tostring(sequence))
-			end)
-			if not connected or generation ~= connectionGeneration then
-				break
-			end
-			if not pollOk then
-				setStatus("Polling failed: " .. tostring(update), true)
-				task.wait(2)
-			else
-				if update.changes and #update.changes > 0 then
-					applyChanges(update.changes)
-				end
-				sequence = update.seq or sequence
-				if connected and status.TextColor3 ~= Color3.fromRGB(255, 139, 139) then
-					setStatus("Connected to " .. tostring(snapshot.name or "project"))
-				end
-			end
+			warn("Rice sync failed: " .. tostring(err))
 		end
 	end)
-end
-
-local function disconnect()
-	connected = false
-	connectionGeneration += 1
-	for _, connection in connections do
-		connection:Disconnect()
-	end
-	table.clear(connections)
-	for _, connection in sourcemapNameConnections do
-		connection:Disconnect()
-	end
-	table.clear(sourcemapNameConnections)
-	connectButton.Text = "Connect"
-	connectButton.BackgroundColor3 = Color3.fromRGB(52, 126, 87)
-	setStatus("Not connected")
-end
-
-toggleButton.Click:Connect(function()
-	widget.Enabled = not widget.Enabled
 end)
-
-connectButton.Activated:Connect(function()
-	if connected then
-		disconnect()
-	else
-		connect()
-	end
-end)
-
-plugin.Unloading:Connect(disconnect)

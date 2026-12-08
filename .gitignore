@@ -1,1 +1,3 @@
 /target/
+/.rice/
+/.rice.generated-*.project.json

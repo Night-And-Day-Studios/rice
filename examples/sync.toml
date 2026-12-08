@@ -1,0 +1,15 @@
+[project]
+name = "my-game"
+source = "src"
+rojo_project = "default.project.json"
+default_destination = "ReplicatedStorage/Shared"
+
+[server]
+port = 37621
+
+[aliases]
+server = "ServerScriptService"
+client = "StarterPlayer/StarterPlayerScripts"
+
+[studio_to_disk]
+default_root = "Studio"
