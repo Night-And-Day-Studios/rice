@@ -1,0 +1,90 @@
+# Rice
+
+Rice is a standalone Roblox project builder and Studio sync tool. It reads `src/`, routes scripts
+using `rice.json`, writes its native `rice.project.json` manifest, and syncs project content
+directly with Roblox Studio through the Rice plugin. Rojo is not required.
+
+## Quick start
+
+Run commands from the Roblox project root so Rice can find `src/` and `rice.json`. Build the
+project, start the watcher, and start Studio sync with:
+
+```powershell
+cargo run --manifest-path "C:\path\to\tools\rice\Cargo.toml" -- --skip-install
+```
+
+Rice creates any missing scaffold files, writes `rice.project.json`, watches source/config changes,
+and serves the Studio plugin at `http://127.0.0.1:34872`. Keep the process running while syncing.
+
+## Roblox Studio plugin
+
+1. In Roblox Studio, create a new plugin script.
+2. Copy [Rice.plugin.lua](./plugin/Rice.plugin.lua) into it.
+3. Use **Save as Local Plugin** from the script's context menu.
+4. Enable **Allow HTTP Requests** in Game Settings > Security.
+5. Run Rice, click **RiceSync** in the Rice toolbar, and connect to
+   `http://127.0.0.1:34872`.
+
+Rice creates the configured mount folders and applies the initial disk snapshot to Studio. Disk
+changes then update Studio, and Studio script edits and new scripts are written back under `src/`.
+The initial snapshot is disk-authoritative: save Studio-only changes before connecting. The server
+binds to loopback only.
+
+## Common commands
+
+Run once and exit after generating the manifest:
+
+```powershell
+cargo run --manifest-path "C:\path\to\tools\rice\Cargo.toml" -- --once --skip-install
+```
+
+Regenerate only `rice.project.json` without scaffolding or watching:
+
+```powershell
+cargo run --manifest-path "C:\path\to\tools\rice\Cargo.toml" -- --sync --once
+```
+
+Watch and rebuild the manifest without starting the Studio server:
+
+```powershell
+cargo run --manifest-path "C:\path\to\tools\rice\Cargo.toml" -- --watch --no-studio-sync --skip-install
+```
+
+Choose a project name, Wally scope, or another local server port:
+
+```powershell
+cargo run --manifest-path "C:\path\to\tools\rice\Cargo.toml" -- --skip-install --port 34900 --scope my-team MyGame
+```
+
+`--force` overwrites scaffold files that already exist. `--skip-install` skips the optional
+`wally install` step. Run `rice --help` for the full option list.
+
+## Project settings and routing
+
+Rice creates `rice.json` on the first normal run. You can edit its routes and source folders; Rice
+reloads the settings while watching. For example:
+
+```json
+{
+  "projectName": "my-game",
+  "watch": true,
+  "routes": {
+    "*": "ReplicatedStorage",
+    "server": "ServerScriptService",
+    "client": "StarterPlayer/StarterPlayerScripts",
+    "gui": "StarterGui"
+  },
+  "folders": ["Features", "Core", "Game"]
+}
+```
+
+Route tags choose a destination without changing the script class:
+
+- `Combat@server.luau` routes a ModuleScript to `ServerScriptService`.
+- `Hud@gui.luau` routes a ModuleScript to `StarterGui`.
+- `Combat.server.luau` creates a Script; `Combat.client.luau` creates a LocalScript.
+- A combination such as `Combat.server@server.luau` routes a Script to the server.
+
+The default scaffold includes startup scripts under `src/startup/`. Wally package installation is
+optional and separate from Rice's Studio sync, which currently maps project scripts and folders
+under `src/`.
